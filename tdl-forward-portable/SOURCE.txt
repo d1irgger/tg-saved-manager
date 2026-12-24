@@ -1,0 +1,8 @@
+底层工具：tdl（Telegram Downloader）
+项目主页：https://github.com/iyear/tdl
+版本：v0.20.4 源码，加只直转补丁（PATCH.txt）后自行编译的 Windows 64 位程序
+补丁作用：direct 模式下受保护（禁止转发）消息直接跳过并报告 SKIPPED_PROTECTED，
+直转失败也不再降级为下载再上传（clone），保证不耗文件流量。
+许可证：AGPL-3.0，见 LICENSE 文件
+tdl.exe SHA256：92030ec0df92b28315d84aa2cfacccca4f8b0a3d1babe66b788105fc9e9a40e3
+中文菜单外壳 tdl_forward.py 为本包附加脚本，源码即文件本身。

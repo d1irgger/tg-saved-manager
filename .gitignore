@@ -1,0 +1,14 @@
+# 运行状态与凭据，永不入库
+**/data/
+**/logs/
+**/runtime/
+*.session
+config.json
+__pycache__/
+
+# 便携包二进制与报告输出
+tdl.exe
+*.zip
+screen-report-*.html
+screen-*.csv
+skipped-*.csv
