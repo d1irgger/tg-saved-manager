@@ -25,6 +25,13 @@
 
 默认只转媒体消息、每条间隔 500ms、每批 100 条；4140 条一段约 45 分钟–1 小时。
 
+## 精简包（Releases 附件）
+
+Releases 上的 `tdl-forward-portable-slim.zip` 约 24.6MB，在 GitHub 网页
+上传的 25MB 上限以内：外壳只用 Python 标准库，runtime 里误带的第三方库
+（Telethon 等）和用不上的扩展模块已删，`tdl.exe` 与功能不变。
+重新打包：`python make_slim_package.py <便携版文件夹>`。
+
 ## 注意
 
 - 登录会话、配置、进度都在解压文件夹的 `data/` 里，整个文件夹不要外发。
