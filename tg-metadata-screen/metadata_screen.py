@@ -2,7 +2,7 @@
 """TG 视频元数据快筛（本地只读，不下载视频片段）。
 
 只用消息元数据（大小、时长、分辨率）算码率，
-按同分辨率组的中位码率对比，标出明显异常的条目。
+按同分辨率组的固定参考码率对比，标出明显异常的条目。
 不转发、不删除、不修改任何消息。
 """
 import asyncio
@@ -16,6 +16,9 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 SESSION_PATH = APP_DIR / "tg_screen_session"
+BASELINE_PATH = APP_DIR / "baseline.json"
+# 默认固定参考码率（kbps）：由分享群组 301 条抽样实测中位校准
+DEFAULT_REFERENCE = {"≤480p": 358, "720p": 933, "1080p": 934, ">1080p": 934, "未知分辨率": 933}
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts", ".m2ts", ".mts", ".wmv", ".flv"}
 
 
@@ -114,22 +117,37 @@ def extract_item(message):
     }
 
 
-def screen(items, title, chat_id, me_id):
+def bucket_of(height):
+    h = height or 0
+    return ("≤480p" if 0 < h <= 480 else "720p" if 0 < h <= 720
+            else "1080p" if 0 < h <= 1080 else ">1080p" if h else "未知分辨率")
+
+
+def compute_reference(items):
+    """由一批视频算各分辨率组中位码率；组内无数据时用默认参考值。"""
+    by = {}
+    for it in items:
+        if it["duration"]:
+            by.setdefault(bucket_of(it["height"]), []).append(it["size"] * 8 / it["duration"] / 1000)
+    reference, counts = {}, {}
+    for b, default in DEFAULT_REFERENCE.items():
+        vals = by.get(b, [])
+        counts[b] = len(vals)
+        reference[b] = round(statistics.median(vals)) if vals else default
+    return reference, counts
+
+
+def screen(items, title, chat_id, me_id, reference=None):
     rows = []
     for it in items:
         bitrate = it["size"] * 8 / it["duration"] / 1000 if it["duration"] else None
-        h = it["height"]
-        bucket = ("≤480p" if 0 < h <= 480 else "720p" if 0 < h <= 720
-                  else "1080p" if 0 < h <= 1080 else ">1080p" if h else "未知分辨率")
+        bucket = bucket_of(it["height"])
         rows.append({"item": it, "bitrate": bitrate, "bucket": bucket})
-    medians = {}
-    for b in {r["bucket"] for r in rows}:
-        vals = [r["bitrate"] for r in rows if r["bucket"] == b and r["bitrate"]]
-        medians[b] = statistics.median(vals) if vals else None
-    all_vals = [r["bitrate"] for r in rows if r["bitrate"]]
-    overall = statistics.median(all_vals) if all_vals else None
+    # 参考码率：默认固定值，或借用群组基准（见 choose_baseline）。
+    # 不用当前池子的中位做基准，避免同一条视频在不同池子结论不同。
+    reference = reference or DEFAULT_REFERENCE
     for r in rows:
-        med = medians.get(r["bucket"]) or overall
+        med = reference.get(r["bucket"], DEFAULT_REFERENCE[r["bucket"]])
         r["median"] = med
         r["ratio"] = (r["bitrate"] / med) if (r["bitrate"] and med) else None
         if not r["item"]["duration"]:
@@ -151,7 +169,7 @@ def screen(items, title, chat_id, me_id):
     with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["标记", "序号", "消息ID", "日期", "文件名", "说明文字", "大小MB", "时长", "分辨率",
-                    "码率kbps", "同组中位码率", "码率比", "格式", "可流式播放", "缩略图数",
+                    "码率kbps", "参考码率", "码率比", "格式", "可流式播放", "缩略图数",
                     "发送者ID", "相册组ID", "浏览量", "转发量", "是否转发", "编辑日期", "文档ID", "DC", "链接"])
         for r in rows:
             it = r["item"]
@@ -201,7 +219,7 @@ def screen(items, title, chat_id, me_id):
         "td,th{border:1px solid #ccc;padding:4px 8px;font-size:13px}</style>"
         f"<h2>{html.escape(title)} 元数据快筛</h2><p>共 {len(rows)} 条；"
         + "，".join(f"{k} {v}" for k, v in counts.items())
-        + "。码率比 = 本条码率 / 同分辨率组中位码率，越低越可疑。"
+        + "。码率比 = 本条码率 / 同分辨率固定参考码率，越低越可疑。"
           "快筛只能抓码率明显异常的，不能证明其余正常。</p>"
           "<p><input id='q' placeholder='搜索文件名/说明文字/消息ID' style='width:320px;padding:6px'> "
           "<select id='f'><option value=''>全部标记</option><option>高度可疑</option><option>可疑</option><option>无时长信息</option></select></p>"
@@ -219,13 +237,7 @@ def screen(items, title, chat_id, me_id):
     return rows
 
 
-async def choose_target(client):
-    print("\n筛查哪里？")
-    print("  1. 我的收藏（Saved Messages）")
-    print("  2. 群组 / 频道")
-    choice = input("输入 1 或 2（直接回车 = 1）: ").strip() or "1"
-    if choice != "2":
-        return "me", "收藏", None
+async def choose_group(client, prompt="输入序号"):
     print("正在列出群组/频道……")
     dialogs = []
     async for dialog in client.iter_dialogs():
@@ -234,17 +246,84 @@ async def choose_target(client):
         if len(dialogs) >= 100:
             break
     if not dialogs:
-        print("没找到群组/频道，改查收藏。")
-        return "me", "收藏", None
+        print("没找到群组/频道。")
+        return None, None, None
     for i, d in enumerate(dialogs, 1):
         kind = "频道" if d.is_channel and not d.is_group else "群组"
         print(f"  {i}. [{kind}] {d.name}")
     while True:
-        text = input(f"输入序号 1-{len(dialogs)}: ").strip()
+        text = input(f"{prompt} 1-{len(dialogs)}: ").strip()
         if text.isdigit() and 1 <= int(text) <= len(dialogs):
             d = dialogs[int(text) - 1]
             return d.entity, d.name or "群组", d.id
         print("序号不对，再输一次。")
+
+
+async def choose_target(client):
+    print("\n筛查哪里？")
+    print("  1. 我的收藏（Saved Messages）")
+    print("  2. 群组 / 频道")
+    choice = input("输入 1 或 2（直接回车 = 1）: ").strip() or "1"
+    if choice != "2":
+        return "me", "收藏", None
+    entity, title, chat_id = await choose_group(client)
+    if entity is None:
+        print("改查收藏。")
+        return "me", "收藏", None
+    return entity, title, chat_id
+
+
+async def inventory(client, entity, filters):
+    seen, items = set(), []
+    for msg_filter in filters:
+        async for message in client.iter_messages(entity, filter=msg_filter):
+            if message.id in seen:
+                continue
+            item = extract_item(message)
+            if item is None:
+                continue
+            seen.add(message.id)
+            items.append(item)
+        print(f"盘点中：已找到 {len(items)} 条视频")
+        await asyncio.sleep(1)
+    return items
+
+
+async def choose_baseline(client, filters):
+    """返回参考码率 dict：默认固定值 / 借用某群组全量中位 / 已保存的借用基准。"""
+    saved = None
+    if BASELINE_PATH.exists():
+        try:
+            saved = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            saved = None
+    print("\n基准用哪套？")
+    print("  1. 固定参考码率（默认）")
+    print("  2. 借用群组基准（选一个群组，盘点它算中位并保存）")
+    if saved:
+        print(f"  3. 已保存的借用基准（{saved.get('total', '?')} 条算出，{saved.get('saved_at', '')}）")
+    choice = input("输入 1/2" + ("/3" if saved else "") + "（直接回车 = 1）: ").strip() or "1"
+    if choice == "3" and saved:
+        ref = {**DEFAULT_REFERENCE, **saved.get("reference", {})}
+        print("已用保存的借用基准：" + "，".join(f"{k}={v}" for k, v in ref.items()))
+        return ref
+    if choice != "2":
+        return dict(DEFAULT_REFERENCE)
+    entity, title, chat_id = await choose_group(client, prompt="选基准群组序号")
+    if entity is None:
+        print("没选到群组，改用固定参考码率。")
+        return dict(DEFAULT_REFERENCE)
+    print("正在盘点基准群组（不下载视频）……")
+    items = await inventory(client, entity, filters)
+    reference, counts = compute_reference(items)
+    from datetime import datetime
+    BASELINE_PATH.write_text(json.dumps({
+        "source_chat_id": chat_id, "total": len(items), "counts": counts,
+        "reference": reference, "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"基准已保存（{len(items)} 条）：" + "，".join(
+        f"{k}={v}（{counts[k]}条）" for k, v in reference.items()))
+    return reference
 
 
 async def run():
@@ -271,6 +350,7 @@ async def run():
     print("正在登录 Telegram（验证码只在本机输入）...")
     await client.start(phone=str(config["phone"]))
     me = await client.get_me()
+    reference = await choose_baseline(client, (InputMessagesFilterVideo, InputMessagesFilterDocument))
     entity, title, chat_id = await choose_target(client)
     mode = input("方式？1=单条测试（先拿一条已知坏视频验证） 2=全量快筛 直接回车=1: ").strip() or "1"
     if mode == "1":
@@ -296,7 +376,7 @@ async def run():
             print("这条不是视频，或不在所选群组/收藏里。")
             await client.disconnect()
             return 1
-        print("正在抽样同群组视频算基准码率（最多 300 条）……")
+        print("正在抽样同群组视频（最多 300 条）……")
         sample, seen_ids = [], set()
         async for message in client.iter_messages(entity, filter=InputMessagesFilterVideo, limit=300):
             if message.id in seen_ids:
@@ -306,12 +386,12 @@ async def run():
                 seen_ids.add(message.id)
                 sample.append(it)
         print(f"抽样 {len(sample)} 条，开始判断……")
-        rows = screen(sample + [item], title, chat_id, getattr(me, "id", None))
+        rows = screen(sample + [item], title, chat_id, getattr(me, "id", None), reference)
         r = next(r for r in rows if r["item"]["message_id"] == item["message_id"])
         print(f"\n测试条目 消息{item['message_id']}: 标记={r['flag']} 时长={fmt_duration(item['duration'])} "
               f"大小={item['size']/1048576:.0f}MB 分辨率={item['width']}x{item['height']} "
               f"码率={round(r['bitrate']) if r['bitrate'] else '?'}kbps "
-              f"同组中位={round(r['median']) if r['median'] else '?'}kbps "
+              f"参考码率={round(r['median']) if r['median'] else '?'}kbps "
               f"码率比={round(r['ratio'], 2) if r['ratio'] is not None else '?'}")
         if r["flag"] in ("高度可疑", "可疑"):
             print("结论：这条坏视频元数据露了马脚，快筛能抓到，值得全量跑。")
@@ -320,20 +400,9 @@ async def run():
         await client.disconnect()
         return 0
     print(f"已登录。开始盘点「{title}」视频元数据（不下载视频）……")
-    seen, items = set(), []
-    for msg_filter in (InputMessagesFilterVideo, InputMessagesFilterDocument):
-        async for message in client.iter_messages(entity, filter=msg_filter):
-            if message.id in seen:
-                continue
-            item = extract_item(message)
-            if item is None:
-                continue
-            seen.add(message.id)
-            items.append(item)
-        print(f"盘点中：已找到 {len(items)} 条视频")
-        await asyncio.sleep(1)
+    items = await inventory(client, entity, (InputMessagesFilterVideo, InputMessagesFilterDocument))
     print(f"「{title}」视频共 {len(items)} 条，开始快筛……")
-    rows = screen(items, title, chat_id, getattr(me, "id", None))
+    rows = screen(items, title, chat_id, getattr(me, "id", None), reference)
     by_id = {r["item"]["message_id"]: r for r in rows}
     while True:
         text = input("\n输入已知坏视频的消息ID（链接最后的数字，多个用逗号隔开，直接回车结束）: ").strip()
