@@ -1,0 +1,41 @@
+diff --git a/core/forwarder/forwarder.go b/core/forwarder/forwarder.go
+index 51a677a..4945118 100644
+--- a/core/forwarder/forwarder.go
++++ b/core/forwarder/forwarder.go
+@@ -248,8 +248,13 @@ func (f *Forwarder) forwardMessage(ctx context.Context, elem Elem, grouped ...*t
+ 
+ 	switch elem.Mode() {
+ 	case ModeDirect:
++		// PATCH (tdl-forward-portable): direct-only, never fall back to clone.
++		// Protected messages are skipped so no download/re-upload traffic occurs.
++		if protectedDialog(elem.From()) || protectedMessage(elem.Msg()) {
++			return errors.Errorf("SKIPPED_PROTECTED msg=%d", elem.Msg().ID)
++		}
+ 		// it can be forwarded via API
+-		if !protectedDialog(elem.From()) && !protectedMessage(elem.Msg()) {
++		if true {
+ 			directForward := func(ids ...int) error {
+ 				randIDs := make([]int64, 0, len(ids))
+ 				for range ids {
+@@ -285,19 +290,17 @@ func (f *Forwarder) forwardMessage(ctx context.Context, elem Elem, grouped ...*t
+ 				}
+ 
+ 				if err = directForward(ids...); err != nil {
+-					goto fallback
++					return err
+ 				}
+ 
+ 				return nil
+ 			}
+ 
+ 			if err = directForward(elem.Msg().ID); err != nil {
+-				goto fallback
++				return err
+ 			}
+ 			return nil
+ 		}
+-	fallback:
+-		fallthrough
+ 	case ModeClone:
+ 		if len(grouped) > 0 {
+ 			media := make([]tg.InputSingleMedia, 0, len(grouped))
